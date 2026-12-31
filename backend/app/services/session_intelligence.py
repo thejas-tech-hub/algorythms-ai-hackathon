@@ -22,6 +22,7 @@ from datetime import datetime
 from typing import Any
 
 from app.core.logging import get_logger
+from app.services.answer_evidence import corrected_claims
 from app.models.adaptive import (
     AdaptiveAction,
     AdaptiveDecision,
@@ -340,13 +341,13 @@ class AdaptiveReasoningEnhancer:
         # Strengths
         if evaluation.strengths:
             parts.append(
-                f"with strengths in {_join_list(evaluation.strengths[:3])}"
+                f"Strengths include {_join_list(evaluation.strengths[:3])}"
             )
 
         # Weaknesses / gaps
         if evaluation.weaknesses:
             parts.append(
-                f"but showed weakness in {_join_list(evaluation.weaknesses[:3])}"
+                f"Areas for review include {_join_list(evaluation.weaknesses[:3])}"
             )
 
         # Misconceptions
@@ -395,8 +396,7 @@ class AdaptiveReasoningEnhancer:
 
         elif action == AdaptiveAction.DEEP_DIVE:
             parts.append(
-                "Strong conceptual understanding detected — probing deeper "
-                "on production trade-offs"
+                "A follow-up will check the remaining gaps in this competency"
             )
 
         elif action == AdaptiveAction.CONCLUDE_INTERVIEW:
@@ -442,6 +442,7 @@ class FinalReportGenerator:
         duration_seconds: float,
         topics_covered: list[str],
         topic_titles: dict[str, str] | None = None,
+        answers_by_evaluation: dict[str, str] | None = None,
     ) -> FinalInterviewReport:
         """Aggregate ALL accumulated evidence into a FinalInterviewReport."""
 
@@ -462,7 +463,8 @@ class FinalReportGenerator:
         )
 
         # ── Aggregate strengths/improvements ────────────────────────
-        strengths, improvements = _aggregate_strengths_improvements(evaluation_history)
+        feedback_history = _unresolved_feedback(evaluation_history, answers_by_evaluation or {})
+        strengths, improvements = _aggregate_strengths_improvements(feedback_history)
 
         # ── Executive summary ───────────────────────────────────────
         executive_summary = _build_executive_summary(
@@ -471,7 +473,7 @@ class FinalReportGenerator:
 
         # ── Detailed feedback ───────────────────────────────────────
         detailed_feedback = _build_detailed_feedback(
-            competency_scores, evaluation_history, decision_history
+            competency_scores, feedback_history, decision_history
         )
 
         report = FinalInterviewReport(
@@ -786,6 +788,32 @@ def _calculate_recommendation(
     return OverallRecommendation.NEEDS_FURTHER_EVALUATION
 
 
+def _unresolved_feedback(history: list[AnswerEvaluation], answers: dict[str, str]) -> list[AnswerEvaluation]:
+    """Retain the original scoring record, but retire gaps demonstrated later."""
+    met: dict[str, set[str]] = {}
+    corrected: dict[str, set[str]] = {}
+    reviewed = []
+    for ev in reversed(history):
+        fixes = corrected.setdefault(ev.competency_id, set())
+        issues = [m for m in ev.misconceptions if m not in fixes]
+        later = met.setdefault(ev.competency_id, set())
+        remaining = [m for m in ev.missing_concepts if m not in later]
+        reviewed.append(ev.model_copy(update={
+            "missing_concepts": remaining,
+            "misconceptions": issues,
+            "weaknesses": [] if later and not remaining and not issues else [
+                w for w in ev.weaknesses if issues or w != "Reconsider the assumption in the answer"
+            ],
+        }))
+        fixes.update(corrected_claims(answers.get(ev.evaluation_id, "")))
+        later.update(item.criterion for item in ev.evidence if item.demonstrated)
+        if ev.depth_reasoning_score >= 40:
+            later.add("Reasoning or trade-off discussion")
+        if ev.practical_understanding_score >= 50:
+            later.add("Practical application or implementation detail")
+    return reviewed[::-1]
+
+
 def _aggregate_strengths_improvements(
     evaluation_history: list[AnswerEvaluation],
 ) -> tuple[list[str], list[str]]:
@@ -833,7 +861,7 @@ def _build_executive_summary(
     # Opening with scope
     assessed_names = [_display_competency_name(cs) for cs in competency_scores if cs.evidence_count > 0]
     if assessed_names:
-        topic_list = ", ".join(assessed_names[:5])
+        topic_list = _join_list(assessed_names)
         parts.append(
             f"The candidate was assessed across {len(assessed_names)} "
             f"competency area(s): {topic_list}"
@@ -888,15 +916,14 @@ def _build_detailed_feedback(
 
     # 1. Strongest competencies
     assessed = [cs for cs in competency_scores if cs.evidence_count > 0]
-    if assessed:
-        sorted_by_score = sorted(assessed, key=lambda x: x.score, reverse=True)
-        strongest = sorted_by_score[:3]
+    strongest = sorted((cs for cs in assessed if cs.score >= 6), key=lambda cs: -cs.score)[:3]
+    if strongest:
         lines = [f"  - {_display_competency_name(cs)}: {cs.score:.1f}/10 ({cs.proficiency.value})" for cs in strongest]
         sections.append("STRONGEST COMPETENCIES:\n" + "\n".join(lines))
 
     # 2. Weakest competencies
-    if assessed:
-        weakest = sorted(assessed, key=lambda x: x.score)[:3]
+    weakest = sorted((cs for cs in assessed if cs.score < 6), key=lambda cs: cs.score)[:3]
+    if weakest:
         lines = [f"  - {_display_competency_name(cs)}: {cs.score:.1f}/10 ({cs.proficiency.value})" for cs in weakest]
         sections.append("AREAS NEEDING IMPROVEMENT:\n" + "\n".join(lines))
 

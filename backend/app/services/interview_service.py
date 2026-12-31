@@ -36,6 +36,9 @@ from app.models.interview import (
     InterviewSessionCreate,
     InterviewSummary,
 )
+from app.services.answer_evidence import (
+    MEMORY_ERROR, TYPE_ERROR, affirmative_steps, check_claims, is_explanation, supporting_scores,
+)
 from app.services.candidate_service import CandidateService
 from app.services.curriculum_retrieval import LocalCurriculumRetriever
 from app.services.session_intelligence import (
@@ -73,15 +76,19 @@ _GENERIC_TOPIC_WORDS = frozenset({
 })
 
 
-def _tokenize(text: str) -> set[str]:
-    """Basic tokenizer: all lowercase tokens > 2 chars."""
-    return {token for token in _TOKEN_RE.findall(text.casefold()) if len(token) > 2}
+_VARIANTS = {
+    "venv": "environment", "environments": "environment", "installing": "install",
+    "installed": "install", "configuring": "configure", "extensions": "extension",
+    "lists": "list", "tuples": "tuple", "downloaded": "download", "pull": "download",
+    "tests": "testing", "tested": "testing", "test": "testing",
+}
 
 
 def _tokenize_content(text: str) -> set[str]:
     """Content-aware tokenizer: removes stopwords for meaningful matching."""
+    normalized = re.sub(r"\b(?:visual studio|vs)\s+code\b", "vscode", text.casefold())
     return {
-        token for token in _TOKEN_RE.findall(text.casefold())
+        _VARIANTS.get(token, token) for token in _TOKEN_RE.findall(normalized)
         if len(token) > 2 and token not in _STOPWORDS
     }
 
@@ -170,18 +177,13 @@ class InterviewService:
     ) -> AnswerEvaluation:
         normalized_answer = answer_text.strip()
         lowered = normalized_answer.casefold()
-        answer_tokens = _tokenize(normalized_answer)
-        answer_content_tokens = _tokenize_content(normalized_answer)
-        plan_tokens = _tokenize(
-            " ".join(
-                [
-                    question_plan.objective,
-                    question_plan.topic_context,
-                    topic_name,
-                    " ".join(question_plan.expected_criteria),
-                ]
-            )
-        )
+        affirmed = affirmative_steps(lowered)
+        answer_content_tokens = _tokenize_content(affirmed)
+        topic_tokens = _tokenize_content(topic_name)
+        criteria = question_plan.expected_criteria
+        known_errors = check_claims(lowered)
+        words = _TOKEN_RE.findall(lowered)
+        substantive = is_explanation(affirmed, question_plan.generated_question_text or "")
 
         # Tokens from the topic name itself — these alone should not satisfy criteria
         trivial_topic_tokens = _topic_name_tokens(topic_name)
@@ -193,29 +195,19 @@ class InterviewService:
         misconceptions: list[str] = []
         evidence: list[RubricEvidence] = []
 
-        practical_markers = ("example", "for instance", "in practice", "trade-off", "tradeoff", "use case")
-        reasoning_markers = ("because", "therefore", "so that", "if", "when", "compared", "trade-off", "tradeoff")
-        uncertainty_markers = ("maybe", "might", "not sure", "i think", "probably", "guess")
-
-        for criterion in question_plan.expected_criteria:
+        for criterion in criteria:
             criterion_content_tokens = _tokenize_content(criterion)
-            # Remove trivial topic-name tokens so they don't cause false positives
-            meaningful_criterion_tokens = criterion_content_tokens - trivial_topic_tokens
-            if not meaningful_criterion_tokens:
-                # Criterion is entirely topic-name words; use full tokens as fallback
-                meaningful_criterion_tokens = criterion_content_tokens
-
-            # Calculate meaningful overlap (excluding stopwords and trivial topic words)
-            meaningful_overlap = meaningful_criterion_tokens & answer_content_tokens
-            total_meaningful = len(meaningful_criterion_tokens)
-
-            # Require >= 2 meaningful overlapping tokens, OR >= 50% coverage
+            meaningful_overlap = criterion_content_tokens & answer_content_tokens
+            total_meaningful = len(criterion_content_tokens)
             coverage_ratio = len(meaningful_overlap) / max(1, total_meaningful)
+            # Topic words can support a specific match (e.g. "Python extension")
+            # but common words such as "Python" by themselves are insufficient.
+            distinctive = meaningful_overlap - trivial_topic_tokens
             is_demonstrated = (
-                len(meaningful_overlap) >= 2
-                or (total_meaningful <= 2 and len(meaningful_overlap) >= 1 and coverage_ratio >= 0.5)
+                substantive and not known_errors and bool(distinctive)
+                and len(meaningful_overlap) >= min(2, max(1, total_meaningful))
+                and coverage_ratio >= 1 / 3
             )
-
             if is_demonstrated:
                 strength = EvidenceStrength.STRONG if coverage_ratio >= 0.6 else EvidenceStrength.MODERATE
                 criterion_hits.append(criterion)
@@ -236,79 +228,57 @@ class InterviewService:
                         criterion=criterion,
                         demonstrated=False,
                         strength=EvidenceStrength.WEAK,
-                        notes=f"Insufficient overlap: {len(meaningful_overlap)} of {total_meaningful} content tokens",
+                        notes=known_errors[0] if known_errors else f"Insufficient evidence for this criterion ({len(meaningful_overlap)}/{total_meaningful} terms)",
                     )
                 )
 
-        concept_overlap = len(answer_tokens & plan_tokens)
-        concept_coverage = 0.0
-        if plan_tokens:
-            concept_coverage = min(1.0, concept_overlap / max(1, len(plan_tokens)))
-
-        word_count = len(answer_tokens)
-        length_score = min(100.0, word_count * 2.5)
-        coverage_score = min(100.0, concept_coverage * 100.0)
-        reasoning_score = min(
-            100.0,
-            (20.0 if any(marker in lowered for marker in reasoning_markers) else 0.0)
-            + (25.0 if any(marker in lowered for marker in practical_markers) else 0.0)
-            + min(55.0, len([token for token in ("because", "therefore", "trade-off", "tradeoff", "compared", "however") if token in lowered]) * 18.0),
-        )
-        practical_score = min(
-            100.0,
-            (35.0 if any(marker in lowered for marker in practical_markers) else 0.0)
-            + (35.0 if any(token in lowered for token in ("implementation", "system", "workflow", "latency", "quality", "retrieval", "architecture")) else 0.0)
-            + min(30.0, word_count),
-        )
-
-        if any(marker in lowered for marker in uncertainty_markers) and word_count < 12:
-            weaknesses.append("The answer sounds uncertain or underdeveloped")
-        if any(marker in lowered for marker in ("always", "never", "guaranteed")) and not any(
-            marker in lowered for marker in ("usually", "depends", "trade-off", "tradeoff")
+        # Score evidence against the actual plan. No points for answer length
+        # or evaluator confidence. Style alone cannot pass an unrelated answer.
+        hit_ratio = len(criterion_hits) / max(1, len(criteria))
+        relevant = len(topic_tokens & answer_content_tokens) / max(1, len(topic_tokens))
+        evidence_score = round(100 * hit_ratio, 2)
+        coverage_score = round(80 * hit_ratio + 20 * relevant, 2)
+        reasoning_score, practical_score = supporting_scores(affirmed, bool(criterion_hits))
+        if not substantive or known_errors:
+            reasoning_score = practical_score = 0
+            coverage_score = 0
+        if known_errors:
+            misconceptions.extend(known_errors)
+        elif re.search(r"\b(?:always (?:works?|succeeds?|guaranteed)|never fails?|guaranteed to)\b", lowered) and not re.search(
+            r"\b(?:usually|depends|trade[ -]?off|unless|except)\b", lowered
         ):
             misconceptions.append("Overly absolute language without acknowledging trade-offs")
-        if word_count < 8:
-            weaknesses.append("Answer is very short and lacks enough detail")
-        elif word_count >= 18:
-            strengths.append("Provided enough detail to support a deeper follow-up")
-        if concept_coverage >= 0.35:
-            strengths.append("Referenced the question context and expected criteria")
+
+        if not substantive:
+            weaknesses.append("Give an explanation in your own words")
+        if criterion_hits:
+            strengths.append(f"Addressed {len(criterion_hits)} of {len(criteria)} expected criteria")
         else:
-            weaknesses.append("Did not address enough of the expected criteria")
-        if reasoning_score >= 50.0:
-            strengths.append("Included explicit reasoning or trade-off discussion")
+            weaknesses.append("No clear evidence for the required criteria")
+        if reasoning_score >= 40:
+            strengths.append("Explained a reason or trade-off")
         else:
             missing_concepts.append("Reasoning or trade-off discussion")
-        if practical_score >= 50.0:
-            strengths.append("Connected the topic to practice or implementation")
+        if practical_score >= 50:
+            strengths.append("Included practical steps or an example")
         else:
             missing_concepts.append("Practical application or implementation detail")
+        if substantive and not known_errors and not criterion_hits and reasoning_score:
+            strengths.append("Attempted to explain a reason")
 
-        confidence_score = min(
-            100.0,
-            40.0
-            + (15.0 if criterion_hits else 0.0)
-            + (20.0 if word_count >= 18 else 0.0)
-            + (15.0 if not misconceptions else -10.0)
-            + (10.0 if concept_overlap else 0.0),
-        )
-        evidence_score = min(100.0, len([item for item in evidence if item.demonstrated]) * 20.0 + concept_coverage * 40.0)
+        confidence_score = round(20 + 60 * hit_ratio + 20 * relevant, 2)
         overall_score = round(
-            min(
-                100.0,
-                (coverage_score * 0.35)
-                + (reasoning_score * 0.25)
-                + (practical_score * 0.2)
-                + (length_score * 0.1)
-                + (confidence_score * 0.1),
-            ),
-            2,
+            0.55 * coverage_score + 0.15 * evidence_score
+            + 0.15 * reasoning_score + 0.15 * practical_score, 2
         )
-
+        if misconceptions:
+            weaknesses.append("Reconsider the assumption in the answer")
+            overall_score = min(overall_score, 35.0)
+            confidence_score = min(confidence_score, 35.0)
         normalized_score = round(overall_score / 10.0, 2)
         rationale_parts = [
             f"Matched {len(criterion_hits)} of {len(question_plan.expected_criteria)} expected criteria",
-            f"Answer length: {word_count} tokens",
+            f"Answer length: {len(words)} tokens",
         ]
         if strengths:
             rationale_parts.append(f"Strengths: {', '.join(strengths[:3])}")
@@ -344,11 +314,7 @@ class InterviewService:
             evidence_score=evidence_score,
             max_score=10.0,
             evidence=evidence,
-            feedback=(
-                "Strong conceptual alignment with clear reasoning and practical detail."
-                if overall_score >= 70.0
-                else "Some relevant signals were present, but the answer needs more completeness and detail."
-            ),
+            feedback=misconceptions[0] if misconceptions else rationale_parts[0],
             strengths=strengths,
             weaknesses=weaknesses,
             missing_concepts=missing_concepts,
@@ -543,8 +509,6 @@ class InterviewService:
 
         # ── Moderate-weak performance (4.0 < score < 5.5) ───────────
         if score < 5.5:
-            if has_misconceptions:
-                return AdaptiveAction.CONTINUE_SAME_TOPIC
             if has_follow_up and (has_weaknesses or has_missing):
                 return AdaptiveAction.DEEP_DIVE
             if comp_questions >= 2:
@@ -598,43 +562,22 @@ class InterviewService:
         if misconceptions:
             target_gap = misconceptions[0]
             question_intent = "challenge misconception"
-        elif action == AdaptiveAction.DEEP_DIVE:
-            # Deep dive: target the most specific missing concept
-            specific_missing = [
-                mc for mc in missing
-                if not mc.startswith("Explain the core idea")
-                and mc not in ("Reasoning or trade-off discussion", "Practical application or implementation detail")
-            ]
-            if specific_missing:
-                target_gap = specific_missing[0]
-                question_intent = "probe specific gap"
+        elif action in (AdaptiveAction.DEEP_DIVE, AdaptiveAction.CONTINUE_SAME_TOPIC):
+            # A diagnostic is not an interview objective. Only use criteria
+            # that the submitted answer was actually assessed against.
+            specific = [m for m in missing if not m.startswith("Explain the core idea")
+                        and m not in ("Reasoning or trade-off discussion", "Practical application or implementation detail")]
+            if specific:
+                target_gap = specific[0]
             elif "Practical application or implementation detail" in missing:
                 target_gap = "practical application"
-                question_intent = "probe practical depth"
             elif "Reasoning or trade-off discussion" in missing:
                 target_gap = "reasoning and trade-offs"
-                question_intent = "probe reasoning depth"
-            elif weaknesses:
-                target_gap = weaknesses[0]
-                question_intent = "address weakness"
-        elif action == AdaptiveAction.CONTINUE_SAME_TOPIC:
-            if weaknesses:
-                target_gap = weaknesses[0]
-                question_intent = "address weakness"
-            elif missing:
-                specific_missing = [
-                    mc for mc in missing
-                    if not mc.startswith("Explain the core idea")
-                ]
-                if specific_missing:
-                    target_gap = specific_missing[0]
-                    question_intent = "assess missing concept"
+            question_intent = "probe specific gap" if target_gap else "review understanding"
         elif action == AdaptiveAction.INCREASE_DIFFICULTY:
             question_intent = "increase depth and complexity"
         elif action == AdaptiveAction.DECREASE_DIFFICULTY:
             question_intent = "verify foundational understanding"
-            if weaknesses:
-                target_gap = weaknesses[0]
         elif action == AdaptiveAction.SWITCH_TOPIC:
             question_intent = "assess new competency"
 
@@ -700,7 +643,7 @@ class InterviewService:
 
         # If we have a specific gap target from the evaluation, use it as a criterion
         target_gap = gap_context.get("target_gap")
-        if target_gap and not target_gap.startswith("Explain"):
+        if target_gap and not gap_context.get("misconceptions"):
             # Only add if it's a real specific gap, not a generic label
             if target_gap not in ("practical application", "reasoning and trade-offs"):
                 criteria.append(target_gap)
@@ -774,6 +717,8 @@ class InterviewService:
             )
 
         topic_name = self._topic_name(next_topic)
+        if next_topic.topic_id != current_plan.competency_id:
+            gap_context.update(target_gap=None, misconceptions=[], previously_demonstrated=[])
 
         question_type = QuestionType.CONCEPTUAL
         if next_topic.type and "coding" in next_topic.type.lower():
@@ -782,7 +727,7 @@ class InterviewService:
             question_type = QuestionType.SYSTEM_DESIGN
 
         retrieval_results = retriever.search(topic_name, limit=1)
-        topic_context = retrieval_results[0].title if retrieval_results else topic_name
+        topic_context = topic_name
         # RC-3 fix: Always use the actual selected topic's objectives, not
         # the retrieval result's objectives.  The retriever may return a
         # different topic whose objectives are unrelated to the question.
@@ -803,12 +748,26 @@ class InterviewService:
             gap_context=gap_context,
         )
 
+        if gap_context.get("misconceptions"):
+            # Ask the candidate to repair the same answer before rotating.
+            expected_criteria = list(current_plan.expected_criteria) or expected_criteria
+        elif (
+            next_topic.topic_id == current_plan.competency_id
+            and gap_context.get("target_gap") in current_plan.expected_criteria
+        ):
+            # On a retry, prioritize missed tasks while preserving objective rotation.
+            missed = [c for c in current_plan.expected_criteria if c in evaluation.missing_concepts]
+            if not current_plan.target_gap:
+                expected_criteria = list(dict.fromkeys(missed + expected_criteria))[:3]
+
         # ── Step 5: Build targeted objective ─────────────────────────
         target_gap = gap_context.get("target_gap")
         question_intent = gap_context.get("question_intent")
         evidence_basis = gap_context.get("evidence_basis", [])
 
-        if target_gap and action in (AdaptiveAction.DEEP_DIVE, AdaptiveAction.CONTINUE_SAME_TOPIC):
+        if gap_context.get("misconceptions"):
+            objective = f"Review a misconception about {topic_name}"
+        elif target_gap and action in (AdaptiveAction.DEEP_DIVE, AdaptiveAction.CONTINUE_SAME_TOPIC):
             objective = f"Probe the candidate's understanding of {target_gap} within {topic_name}"
         elif action == AdaptiveAction.INCREASE_DIFFICULTY:
             objective = f"Assess the candidate's deeper understanding and application of {topic_name}"
@@ -893,148 +852,40 @@ class InterviewService:
 
         Uses deterministic templates that reference actual evaluation gaps.
         """
-        target_gap = gap_context.get("target_gap")
-        misconceptions = gap_context.get("misconceptions", [])
-        weaknesses = gap_context.get("weaknesses", [])
-        strengths = gap_context.get("strengths", [])
-        previously_demonstrated = gap_context.get("previously_demonstrated", [])
-        missing = gap_context.get("missing_concepts", [])
-
-        # Short label for what was demonstrated
-        demonstrated_summary = previously_demonstrated[0] if previously_demonstrated else None
-
-        # ── Question type overrides (coding / system design) ─────────
-        if question_type == QuestionType.CODING:
-            if target_gap:
-                question = (
-                    f"For {topic_name}, write or describe an implementation that specifically addresses {target_gap}. "
-                    f"Explain the key trade-offs in your approach."
-                )
+        criteria = target_criteria or []
+        errors = gap_context.get("misconceptions", [])
+        # Show the tasks that will be scored. Never interpolate a diagnostic
+        # or an unrelated criterion from the preceding topic into a prompt.
+        tasks = " ".join(item.rstrip(".") + "." for item in criteria)
+        if errors:
+            if MEMORY_ERROR in errors:
+                question = ("Let's examine the storage assumption. What happens to data held only "
+                            "in RAM after power loss? How would you preserve it across restarts?")
+            elif TYPE_ERROR in errors:
+                question = ("Let's revisit Python mutability. What happens if you assign to an "
+                            "element of a list and then try the same assignment with a tuple?")
             else:
-                question = (
-                    f"For {topic_name} at {difficulty.value} difficulty, how would you implement this in practice "
-                    f"and explain the key trade-offs?"
-                )
-        elif question_type == QuestionType.SYSTEM_DESIGN:
-            if target_gap:
-                question = (
-                    f"For {topic_name}, design an approach that addresses {target_gap}. "
-                    f"Outline the architecture choices, failure modes, and trade-offs."
-                )
-            else:
-                question = (
-                    f"For {topic_name} at {difficulty.value} difficulty, outline the architecture choices, "
-                    f"failure modes, and trade-offs you would consider."
-                )
-
-        # ── DEEP_DIVE: target specific gaps ──────────────────────────
-        elif action == AdaptiveAction.DEEP_DIVE:
-            if target_gap and demonstrated_summary:
-                question = (
-                    f"You explained {demonstrated_summary}. Now let's go deeper into {target_gap}. "
-                    f"How would you apply it in a real project, and what trade-off would you consider?"
-                )
-            elif target_gap:
-                question = (
-                    f"Let's dig deeper into {target_gap} within {topic_name}. "
-                    f"Walk me through how this works in practice and what challenges you might encounter."
-                )
-            else:
-                # Fallback for deep dive without a specific gap
-                if target_criteria:
-                    question = (
-                        f"For {topic_name}, let's explore further: {target_criteria[0]}. "
-                        f"Explain with a concrete example."
-                    )
-                else:
-                    question = (
-                        f"For {topic_name} at {difficulty.value} difficulty, walk me through the core concept "
-                        f"more carefully and correct the gap from your last answer."
-                    )
-
-        # ── CONTINUE_SAME_TOPIC with misconception ───────────────────
-        elif action == AdaptiveAction.CONTINUE_SAME_TOPIC and misconceptions:
-            question = (
-                f"You mentioned that {misconceptions[0].lower()}. Let's examine that assumption. "
-                f"When would it not hold, and what would be the correct approach for {topic_name}?"
-            )
-
-        # ── CONTINUE_SAME_TOPIC with weakness ────────────────────────
-        elif action == AdaptiveAction.CONTINUE_SAME_TOPIC and target_gap:
-            question = (
-                f"Let's revisit {topic_name}. Your previous answer was weaker on {target_gap}. "
-                f"Walk me through that part using a concrete example."
-            )
-
-        # ── CONTINUE_SAME_TOPIC (general — rotate objective) ─────────
-        elif action == AdaptiveAction.CONTINUE_SAME_TOPIC:
-            if target_criteria:
-                question = (
-                    f"Still on {topic_name}: {target_criteria[0]}. "
-                    f"Explain this in your own words and give one concrete example."
-                )
-            else:
-                question = (
-                    f"For {topic_name} at {difficulty.value} difficulty, explain the main idea "
-                    f"in your own words and give one concrete example."
-                )
-
-        # ── INCREASE_DIFFICULTY ──────────────────────────────────────
-        elif action == AdaptiveAction.INCREASE_DIFFICULTY:
-            if demonstrated_summary:
-                question = (
-                    f"Good understanding of {demonstrated_summary}. Now for {topic_name} at "
-                    f"{difficulty.value} difficulty, go one level deeper and explain how you "
-                    f"would apply this in a realistic scenario with real constraints."
-                )
-            elif target_criteria:
-                question = (
-                    f"For {topic_name} at {difficulty.value} difficulty: {target_criteria[0]}. "
-                    f"Include trade-offs and edge cases in your answer."
-                )
-            else:
-                question = (
-                    f"For {topic_name} at {difficulty.value} difficulty, go one level deeper "
-                    f"and explain how you would apply this in a realistic scenario."
-                )
-
-        # ── DECREASE_DIFFICULTY ──────────────────────────────────────
-        elif action == AdaptiveAction.DECREASE_DIFFICULTY:
-            if target_gap:
-                question = (
-                    f"Let's take a step back on {topic_name}. Can you explain the basics of "
-                    f"{target_gap} in simple terms?"
-                )
-            elif target_criteria:
-                question = (
-                    f"Let's simplify. For {topic_name}: {target_criteria[0]}. "
-                    f"Explain the fundamentals in your own words."
-                )
-            else:
-                question = (
-                    f"For {topic_name} at {difficulty.value} difficulty, explain the fundamental "
-                    f"concept step by step."
-                )
-
-        # ── SWITCH_TOPIC ─────────────────────────────────────────────
-        elif action == AdaptiveAction.SWITCH_TOPIC:
-            if target_criteria:
-                question = (
-                    f"Let's move to a new area. For {topic_name}: {target_criteria[0]}. "
-                    f"Explain the main idea and one practical consideration."
-                )
-            else:
-                question = (
-                    f"For {topic_name}, explain the main concept in your own words "
-                    f"and describe one practical example or trade-off you would consider."
-                )
-
-        # ── Fallback ─────────────────────────────────────────────────
+                question = "Let's examine that assumption. Under what conditions might it fail?"
+            question += f" Relate your answer to {topic_name}. {tasks}"
         else:
-            question = (
-                f"For {topic_name} at {difficulty.value} difficulty, explain the main idea "
-                f"in your own words and give one concrete example."
-            )
+            intro = {
+                AdaptiveAction.DEEP_DIVE: "Let's look more closely at",
+                AdaptiveAction.CONTINUE_SAME_TOPIC: "Let's revisit",
+                AdaptiveAction.INCREASE_DIFFICULTY: "Consider a more advanced task in",
+                AdaptiveAction.DECREASE_DIFFICULTY: "Let's review the basics of",
+                AdaptiveAction.SWITCH_TOPIC: "Let's move to",
+            }.get(action, "Consider")
+            if action == AdaptiveAction.DECREASE_DIFFICULTY:
+                prompt = "How would you do this? Walk through a simple example."
+            elif question_type == QuestionType.CODING:
+                prompt = "How would you implement and test this? Explain one trade-off."
+            elif question_type == QuestionType.SYSTEM_DESIGN:
+                prompt = "How would you design this? Explain one failure mode and a trade-off."
+            elif action == AdaptiveAction.INCREASE_DIFFICULTY:
+                prompt = "How would you handle an edge case? Explain your trade-offs."
+            else:
+                prompt = "How would you do this in practice? Give an example and explain your choices."
+            question = f"{intro} {topic_name}. {tasks} {prompt}"
 
         # ── Deduplication ────────────────────────────────────────────
         question = self._deduplicate_question(
@@ -1065,17 +916,23 @@ class InterviewService:
         if question not in asked_set:
             return question
 
-        # Try using the next criterion as an alternate angle
+        # Prefer an alternate angle but keep the full rubric visible.
         if target_criteria and len(target_criteria) > 1:
             alt_question = (
                 f"For {topic_name} at {difficulty.value} difficulty: {target_criteria[1]}. "
                 f"Explain with a specific example and any trade-offs."
             )
             if alt_question not in asked_set:
-                return alt_question
+                rest = " ".join(item.rstrip(".") + "." for i, item in enumerate(target_criteria) if i != 1)
+                expanded = f"{alt_question} Also cover the following. {rest}"
+                if expanded not in asked_set:
+                    return expanded
 
         # Final fallback: append differentiator
-        return f"{question} Approach this from a different angle than before."
+        alternative = f"{question} Approach this from a different angle than before."
+        if alternative in asked_set:
+            return f"Follow-up {len(asked_set) + 1}: {question}"
+        return alternative
 
     def _build_first_question(self, candidate) -> tuple[str, str, DifficultyLevel, QuestionPlan]:
         curriculum_repo = CurriculumRepository()
@@ -1110,7 +967,7 @@ class InterviewService:
 
         retrieval_results = retriever.search(selected_topic.title or selected_topic.topic_id, limit=1)
         retrieval_context = retrieval_results[0] if retrieval_results else None
-        topic_context = retrieval_context.title if retrieval_context else selected_topic.title or selected_topic.topic_id
+        topic_context = self._topic_name(selected_topic)
         # RC-3 fix: Always use the actual selected topic's objectives.
         objectives = list(selected_topic.objectives) if selected_topic.objectives else (
             retrieval_context.objectives if retrieval_context else []
@@ -1130,10 +987,7 @@ class InterviewService:
             question_type=question_type,
             topic_context=topic_context,
             objective=f"Assess the candidate's understanding of {selected_topic.title or selected_topic.topic_id}",
-            expected_criteria=[
-                f"Explain the core idea behind {selected_topic.title or selected_topic.topic_id}",
-                *[objective for objective in objectives[:2]],
-            ],
+            expected_criteria=objectives[:3] or [f"Explain the purpose of {topic_context}"],
             selection_reasoning=(
                 f"Selected {selected_topic.title or selected_topic.topic_id} from the candidate's completed curriculum "
                 f"and started at {target_difficulty.value} difficulty."
@@ -1141,8 +995,8 @@ class InterviewService:
         )
 
         question_text = (
-            f"For {selected_topic.title or selected_topic.topic_id}, explain the main concept in your own words "
-            f"and describe one practical example or trade-off you would consider."
+            f"For {topic_context}, explain the main concept in your own words. "
+            f"{'. '.join(plan.expected_criteria)}. Give an example and explain one trade-off."
         )
         plan.generated_question_text = question_text
         return question_text, selected_topic.title or selected_topic.topic_id, target_difficulty, plan
@@ -1375,6 +1229,7 @@ class InterviewService:
         )
         session.question_number += 1
         session.questions_asked += 1
+        answered_topic = session.current_topic
         session.current_question = question_text
         session.question = question_text
         session.current_topic = current_topic
@@ -1387,10 +1242,10 @@ class InterviewService:
         if current_plan.competency_id not in evaluated_topic_ids:
             evaluated_topic_ids.append(current_plan.competency_id)
 
-        # RC-2 fix: Extend topic_titles mapping with the new topic
+        # The answer belongs to the previous topic, even after a switch.
         topic_titles = dict(session.metadata.get("topic_titles", {}))
         topic_titles[current_plan.competency_id] = (
-            session.current_topic or current_plan.topic_context or current_plan.competency_id
+            answered_topic or current_plan.topic_context or current_plan.competency_id
         )
         topic_titles[question_plan.competency_id] = current_topic  # next topic's title
 
@@ -1546,6 +1401,12 @@ class InterviewService:
             duration_seconds=round(duration, 2),
             topics_covered=topics_covered_titles,
             topic_titles=topic_titles,
+            answers_by_evaluation={
+                trace["evaluation_id"]: trace["candidate_answer"]
+                for trace in session.metadata.get("evaluation_traces", [])
+                if isinstance(trace, dict) and trace.get("evaluation_id")
+                and isinstance(trace.get("candidate_answer"), str)
+            },
         )
 
         # Store the report in session metadata for auditability
